@@ -92,16 +92,9 @@ php tests/run.php
 
 42 checks: the engine against a local test site (up, error, slow, redirect, keyword), private-address refusals, state changes and one alert per change, 90-day cleanup, uptime maths, the public page (escaping, no addresses leaked) and the admin (login, CSRF, validation, brute-force limit, delete, cron).
 
-## Need help setting it up?
-
-Made by Ninth Life Labs. Need a custom website, a web app, or a basic security check of your site? Get in touch:
-
-[![Facebook](https://img.shields.io/badge/Facebook-Ninth%20Life%20Labs-1877F2?style=for-the-badge&logo=facebook&logoColor=white)](https://www.facebook.com/profile.php?id=61596408329725)
-[![Email](https://img.shields.io/badge/Email-team.ninthlifelabs%40gmail.com-EA4335?style=for-the-badge&logo=gmail&logoColor=white)](mailto:team.ninthlifelabs@gmail.com)
-
 ## More tools
 
-**Everyday tools from Ninth Life Labs** (small PHP programs you run on your own hosting)
+**Everyday tools** (small PHP programs you run on your own hosting)
 
 | Tool | What it does |
 |---|---|
