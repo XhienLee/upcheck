@@ -99,6 +99,8 @@ Open <http://127.0.0.1:8800/admin.php>. For real hosting use Apache or nginx wit
 | Setting (environment variable) | Default | Meaning |
 |---|---|---|
 | `UPCHECK_DATA_DIR` | `upcheck_data` next to the repo folder | Database, secret and admin password hash |
+| `KIT_TRUSTED_PROXY` | none | Proxies whose visitor-address header to believe, if the site sits behind Cloudflare or a proxy (see Behind a proxy or CDN) |
+| `KIT_FORWARDED_HEADER` | `X-Forwarded-For` | Header that holds the visitor address |
 | `UPCHECK_FAILS_BEFORE_DOWN` | 2 | Failed checks in a row before a service is marked down |
 | `UPCHECK_MAIL_FROM` | server default | From address for alert emails |
 | `UPCHECK_ALLOW_PRIVATE` | off | `1` allows watching private addresses (internal tools) |
