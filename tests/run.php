@@ -72,6 +72,53 @@ try {
     check('uptime: 30 days of bars, today has data', count($days) === 30 && end($days) !== null && reset($days) === null);
     check('mail: header injection and bad addresses are refused', !uc_mail("a@b.com\r\nBcc: x@y.com", 's', 'b') && !uc_mail('not-an-address', 's', 'b') && uc_emails("a@b.com, bad, c@d.org\nx@y.com") === ['a@b.com', 'c@d.org', 'x@y.com']);
 
+    // ---- push alerts, alert bookkeeping, parallel checks, the run lock ----
+    check('push: ntfy needs an https topic address', uc_push_problem('ntfy', 'nope', '', '') !== '' && uc_push_problem('ntfy', 'https://ntfy.sh/', '', '') !== '');
+    check('push: discord must be a discord webhook', uc_push_problem('discord', 'https://evil.example/api/webhooks/1/x', '', '') !== '' && uc_push_problem('discord', 'https://discord.com/api/webhooks/123456/AbC_dEf-1', '', '') === '');
+    check('push: telegram token and chat are checked', uc_push_problem('telegram', '', 'abc', '1') !== '' && uc_push_problem('telegram', '', '123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw0', 'not a chat') !== '' && uc_push_problem('telegram', '', '123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw0', '-100123456') === '' && uc_push_problem('telegram', '', '123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw0', '@mychannel') === '');
+    putenv('UPCHECK_ALLOW_PRIVATE=0');
+    check('push: an ntfy address on a private network is refused', str_contains(uc_push_problem('ntfy', 'https://127.0.0.1/topic', '', ''), 'private') && str_contains(uc_push_problem('ntfy', 'https://100.64.0.5/topic', '', ''), 'private'));
+    putenv('UPCHECK_ALLOW_PRIVATE=1');
+    check('push: nothing is sent when no channel is chosen', uc_push_send('t', 'b', ['kind' => 'none', 'url' => '', 'token' => '', 'chat' => '']) === null);
+    $pushed = [];
+    $GLOBALS['uc_pusher'] = function ($kind, $title, $body) use (&$pushed) { $pushed[] = compact('kind', 'title', 'body'); return ''; };
+    $r = uc_push_send("Down\r\nX-Evil: 1", str_repeat('x', 3000), ['kind' => 'ntfy', 'url' => "$base/topic", 'token' => '', 'chat' => '']);
+    check('push: titles lose line breaks and long bodies are cut', $r['ok'] && !str_contains($pushed[0]['title'], "\n") && mb_strlen($pushed[0]['body']) === 1500);
+    uc_set('push_kind', 'ntfy'); uc_set('push_url', "$base/topic"); uc_set('alert_emails', 'boss@example.com');
+    $mails = []; $pushed = [];
+    uc_alert('[Down] X', 'it broke');
+    check('alert: email and push both go out, and success is remembered', count($mails) === 1 && count($pushed) === 1 && uc_setting('last_alert_error') === '' && (int) uc_setting('last_alert_at') > 0);
+    $GLOBALS['uc_mailer'] = fn() => false;
+    uc_alert('[Down] X', 'it broke');
+    check('alert: a failed email is recorded instead of vanishing', str_contains(uc_setting('last_alert_error'), 'email to boss@example.com'));
+    $GLOBALS['uc_pusher'] = fn() => 'it answered with status 500';
+    uc_alert('[Down] X', 'it broke');
+    check('alert: a failed push is recorded with its reason', str_contains(uc_setting('last_alert_error'), 'ntfy (it answered with status 500)'));
+    uc_set('alert_emails', ''); uc_set('push_kind', 'none');
+    uc_alert('[Down] X', 'it broke');
+    check('alert: having nobody to tell is recorded too', str_contains(uc_setting('last_alert_error'), 'nobody is set up'));
+    unset($GLOBALS['uc_pusher']);
+    $GLOBALS['uc_mailer'] = function ($to, $subject, $body) use (&$mails) { $mails[] = compact('to', 'subject', 'body'); return true; };
+    uc_set('alert_emails', 'boss@example.com, ops@example.com');
+
+    // a fresh little server with plenty of workers, so earlier slow requests cannot be holding the pool
+    $pport = $port + 800;
+    $psrv = proc_open([PHP_BINARY, '-S', "127.0.0.1:$pport", "$root/tests/target.php"], [0 => ['pipe', 'r'], 1 => ['file', "$work/p.log", 'a'], 2 => ['file', "$work/p.log", 'a']], $ppipes, null, getenv() + ['PHP_CLI_SERVER_WORKERS' => '8']);
+    for ($i = 0; $i < 50 && !@fsockopen('127.0.0.1', $pport); $i++) usleep(100000);
+    $pm = fn(string $path, array $o = []) => $o + ['id' => 1, 'url' => "http://127.0.0.1:$pport" . $path, 'expect' => 0, 'keyword' => '', 'timeout' => 10, 'name' => 'T'];
+    $t0 = microtime(true);
+    $many = uc_check_many([$pm('/slow'), $pm('/slow'), $pm('/slow')]);
+    $took = microtime(true) - $t0;
+    $mixed = uc_check_many([$pm('/ok'), $pm('/err'), $pm('/ok')]);
+    proc_terminate($psrv); proc_close($psrv);
+    check('parallel: three 4-second sites take about 4 seconds, not 12', $took < 8.5 && $many[0]['ok'] && $many[1]['ok'] && $many[2]['ok'], round($took, 1) . 's');
+    check('parallel: results stay in the order given, each with its own answer and time', $mixed[0]['ok'] && !$mixed[1]['ok'] && $mixed[1]['status'] === 500 && $mixed[2]['ok'] && $mixed[0]['ms'] < 3000 && $many[0]['ms'] >= 3500, json_encode(array_column($many, 'ms')) . json_encode(array_column($mixed, 'ms')));
+    $redir = uc_check_many([$m('/redir'), $m('/', ['url' => 'http://127.0.0.1:1/'])]);
+    check('parallel: redirects are followed and a dead port fails alone', $redir[0]['ok'] && !$redir[1]['ok'] && $redir[1]['err'] !== '');
+    check('parallel: an empty list is fine', uc_check_many([]) === []);
+    $lock = uc_try_lock();
+    check('lock: a second run cannot start while one holds the lock', $lock !== null && uc_try_lock() === null);
+
     $db->prepare('UPDATE monitors SET name = ? WHERE name = "Steady"')->execute(['<b>Shop</b> & co']);
     $get = function (string $path, ?array $post = null, string $jar = 'a') use ($wport, $work) {
         $c = curl_init("http://127.0.0.1:$wport/$path");
@@ -121,6 +168,22 @@ try {
     $set = $get('admin.php', ['csrf' => $tok, 'do' => 'settings', 'emails' => 'a@b.com, junk, c@d.com', 'title' => 'ACME status']);
     check('admin: alert emails are cleaned and saved', uc_setting('alert_emails') === 'a@b.com, c@d.com' && uc_setting('page_title') === 'ACME status');
     check('admin: the public page uses the new title', str_contains($get('')['body'], 'ACME status'));
+    $r = $get('admin.php', ['csrf' => $tok, 'do' => 'run']);
+    check('admin: "Check now" refuses to run on top of a run in progress', str_contains($r['body'], 'already running'));
+    flock($lock, LOCK_UN); fclose($lock);
+    check('admin: "Check now" works once the lock is free', str_contains($get('admin.php', ['csrf' => $tok, 'do' => 'run'])['body'], 'Checked '));
+    $bad = $get('admin.php', ['csrf' => $tok, 'do' => 'settings', 'emails' => 'z@z.com', 'title' => 'Should not save', 'push_kind' => 'ntfy', 'ntfy_url' => 'nope']);
+    check('admin: a bad push address saves nothing, not even the other fields', str_contains($bad['body'], 'Nothing was saved') && uc_setting('page_title') === 'ACME status' && uc_setting('alert_emails') === 'a@b.com, c@d.com');
+    $good = $get('admin.php', ['csrf' => $tok, 'do' => 'settings', 'emails' => 'a@b.com', 'title' => 'ACME status', 'push_kind' => 'ntfy', 'ntfy_url' => "$base/mytopic"]);
+    check('admin: a good ntfy address is saved', str_contains($good['body'], 'Saved.') && uc_setting('push_kind') === 'ntfy' && uc_setting('push_url') === "$base/mytopic");
+    $tg = $get('admin.php', ['csrf' => $tok, 'do' => 'settings', 'emails' => 'a@b.com', 'title' => 'ACME status', 'push_kind' => 'telegram', 'tg_token' => '123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw0', 'tg_chat' => '12345']);
+    $keep = $get('admin.php', ['csrf' => $tok, 'do' => 'settings', 'emails' => 'a@b.com', 'title' => 'ACME status', 'push_kind' => 'telegram', 'tg_token' => '', 'tg_chat' => '12345']);
+    check('admin: a saved Telegram token is kept when the box is left blank, and never shown', str_contains($keep['body'], 'Saved.') && uc_setting('tg_token') === '123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw0' && !str_contains($keep['body'], 'AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw0'));
+    $get('admin.php', ['csrf' => $tok, 'do' => 'settings', 'emails' => 'a@b.com', 'title' => 'ACME status', 'push_kind' => 'ntfy', 'ntfy_url' => "$base/mytopic"]);
+    $tp = $get('admin.php', ['csrf' => $tok, 'do' => 'testpush']);
+    check('admin: a test push that the server refuses is reported, with the reason', str_contains($tp['body'], 'failed') && str_contains($tp['body'], 'status 404'));
+    uc_set('last_alert_at', (string) time()); uc_set('last_alert_error', 'email to a@b.com');
+    check('admin: a failed alert shows a warning on the dashboard', str_contains($get('admin.php')['body'], 'was not delivered everywhere'));
     $mails = [];
     $get('admin.php', ['csrf' => $tok, 'do' => 'testmail']);
     $get('admin.php', ['csrf' => $tok, 'do' => 'delete', 'id' => (string) $flaky]);

@@ -1,5 +1,6 @@
 <?php
 declare(strict_types=1);
+require_once __DIR__ . '/kit.php';
 
 
 function uc_env(string $k, string $d = ''): string { $v = getenv($k); return $v === false || $v === '' ? $d : $v; }
@@ -33,9 +34,7 @@ function uc_setting(string $k, string $d = ''): string { $q = uc_db()->prepare('
 function uc_set(string $k, string $v): void { uc_db()->prepare('INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v')->execute([$k, $v]); }
 
 function uc_client(): string {
-    $ip = $_SERVER['REMOTE_ADDR'] ?? '0';
-    $net = str_contains($ip, ':') ? implode(':', array_slice(explode(':', $ip), 0, 4)) : $ip;
-    return hash_hmac('sha256', $net, uc_secret());
+    return hash_hmac('sha256', kit_net(kit_client_ip()), uc_secret());
 }
 
 function uc_limit(string $bucket, int $max, int $window, ?string $who = null): bool {
@@ -55,12 +54,12 @@ function uc_headers(): void {
     header('Referrer-Policy: no-referrer');
     header('Permissions-Policy: camera=(), microphone=(), geolocation=()');
     header('Cross-Origin-Opener-Policy: same-origin');
-    if (!empty($_SERVER['HTTPS'])) header('Strict-Transport-Security: max-age=31536000');
+    if (kit_is_https()) header('Strict-Transport-Security: max-age=31536000');
 }
 
 function uc_session(): void {
     if (session_status() === PHP_SESSION_ACTIVE) return;
-    session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax', 'secure' => !empty($_SERVER['HTTPS'])]);
+    session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax', 'secure' => kit_is_https()]);
     session_name('upcheck');
     session_start();
     $_SESSION['csrf'] ??= bin2hex(random_bytes(16));

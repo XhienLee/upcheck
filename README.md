@@ -34,6 +34,14 @@ No accounts, no tracking, no monthly fee. It is a small PHP program you run on y
 - The share of checks that worked and how fast the site answered
 - A list of recent problems and how long each lasted
 - An email when something goes down **and** when it comes back. One slow answer won't wake you up: it takes 2 failed checks in a row.
+- Optional **phone alerts** through ntfy, Telegram or Discord, set up in **admin.php** under Alerts. Press **Send a test push** after saving. If an alert could not be delivered the dashboard says so.
+
+### Set up a phone alert
+- **ntfy**: install the ntfy app, subscribe to a topic with a long random name, and enter that topic (or a full address for your own ntfy server).
+- **Telegram**: talk to @BotFather to make a bot and copy its token, send your bot any message, then enter the token and your chat number. The token is stored on the server and never shown again.
+- **Discord**: in a channel's Integrations settings make a webhook and paste its address.
+
+Checks run in parallel, and pressing **Check now** while the scheduled run is working just tells you a check is already running.
 
 ## Is it safe? What can it not do?
 
@@ -43,6 +51,17 @@ No accounts, no tracking, no monthly fee. It is a small PHP program you run on y
 - Emails come from the server's own mail. If they land in spam, set `UPCHECK_MAIL_FROM` to an address on your domain.
 - The public page shows service **names** only, never addresses.
 - It is not a security scanner. For that see [Sitecheck](https://github.com/XhienLee/sitecheck).
+
+## Behind a proxy or CDN
+
+By default the app trusts nobody about the visitor's address: it uses the connection's own address. If you sit behind Cloudflare, a load balancer or a reverse proxy, every visitor would otherwise look like the proxy and share one rate limit. Tell the app which proxies to believe:
+
+```bash
+KIT_TRUSTED_PROXY=203.0.113.10,198.51.100.0/24      # only proxies you control or use
+KIT_FORWARDED_HEADER=X-Forwarded-For                 # or CF-Connecting-IP, if your CDN sets it
+```
+
+Only list real proxies: anyone else could fake the header. IPv6 visitors are grouped by their /64, since one person controls a whole /64. `kit.php` is a shared copy kept in the [phpkit](https://github.com/XhienLee/phpkit) repository; do not edit it here.
 
 ## Questions
 

@@ -14,12 +14,15 @@ function uc_schema(PDO $db): void {
     $db->exec('CREATE TABLE IF NOT EXISTS incidents (id INTEGER PRIMARY KEY, monitor INTEGER NOT NULL, started INTEGER NOT NULL, ended INTEGER, reason TEXT)');
 }
 
+/** Takes the "one run at a time" lock. Returns the lock to hold until finished, or null when another run is going. */
+function uc_try_lock() {
+    $f = fopen(uc_data_dir() . '/cron.lock', 'c');
+    return $f && flock($f, LOCK_EX | LOCK_NB) ? $f : null;
+}
+
 function uc_allow_private(): bool { return uc_env('UPCHECK_ALLOW_PRIVATE') === '1'; }
 
-function uc_public_ip(string $ip): bool {
-    return filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false
-        && !preg_match('/^(::ffff:|64:ff9b:|2002:|fe80:|fc|fd)/i', $ip);
-}
+function uc_public_ip(string $ip): bool { return kit_public_ip($ip); }
 
 function uc_clean_url(string $url): string {
     $url = trim($url);
@@ -46,49 +49,87 @@ function uc_resolve(string $host): array|string {
     return $ips;
 }
 
-function uc_check(array $m): array {
-    $url = $m['url'];
-    $start = microtime(true);
-    $res = ['ok' => false, 'ms' => 0, 'status' => 0, 'err' => ''];
-    $timeout = max(2, min(30, (int) $m['timeout']));
-    for ($hop = 0; $hop <= 3; $hop++) {
-        $p = parse_url($url);
-        $host = strtolower($p['host'] ?? '');
-        $ips = uc_resolve($host);
-        if (is_string($ips)) { $res['err'] = $ips; break; }
-        $scheme = strtolower($p['scheme'] ?? 'http');
-        $port = $p['port'] ?? ($scheme === 'https' ? 443 : 80);
-        $ip = $ips[0];
-        $headers = []; $body = '';
-        $c = curl_init($url);
-        curl_setopt_array($c, [
-            CURLOPT_RESOLVE => ["$host:$port:" . (str_contains($ip, ':') ? "[$ip]" : $ip)],
-            CURLOPT_FOLLOWLOCATION => false, CURLOPT_TIMEOUT => $timeout, CURLOPT_CONNECTTIMEOUT => min(5, $timeout),
-            CURLOPT_USERAGENT => 'Upcheck/1.0 (uptime monitor)', CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
-            CURLOPT_HTTPHEADER => ['Accept-Encoding: identity'],
-            CURLOPT_HEADERFUNCTION => function ($c, $l) use (&$headers) { if (($i = strpos($l, ':')) > 0) $headers[strtolower(substr($l, 0, $i))] = trim(substr($l, $i + 1)); return strlen($l); },
-            CURLOPT_WRITEFUNCTION => function ($c, $d) use (&$body) { $body .= $d; return strlen($body) > 262144 ? -1 : strlen($d); },
-        ]);
-        curl_exec($c);
-        $errno = curl_errno($c);
-        $status = (int) curl_getinfo($c, CURLINFO_RESPONSE_CODE);
-        $error = curl_error($c);
-        curl_close($c);
-        if ($errno && $errno !== 23) { $res['err'] = $errno === 28 ? 'Timed out after ' . $timeout . ' seconds' : ($errno === 60 ? 'The security certificate is not valid' : 'Could not connect (' . $error . ')'); break; }
-        if ($status >= 300 && $status < 400 && isset($headers['location']) && $hop < 3) {
-            $url = uc_absolute($url, $headers['location']);
-            continue;
-        }
-        $res['status'] = $status;
-        $want = (int) $m['expect'];
-        $statusOk = $want > 0 ? $status === $want : ($status >= 200 && $status < 400);
-        if (!$statusOk) $res['err'] = "Answered with status $status";
-        elseif ($m['keyword'] !== '' && stripos($body, $m['keyword']) === false) $res['err'] = 'The page does not contain "' . $m['keyword'] . '"';
-        else $res['ok'] = true;
-        break;
+/** Checks one monitor. (Many at once: uc_check_many.) */
+function uc_check(array $m): array { return uc_check_many([$m])[0]; }
+
+/** Starts the next request for a monitor's state. Returns the curl handle, or null when it already has an answer. */
+function uc_hop_start(stdClass $st): ?CurlHandle {
+    $p = parse_url($st->url);
+    $host = strtolower($p['host'] ?? '');
+    $ips = uc_resolve($host);
+    if (is_string($ips)) { $st->res['err'] = $ips; return null; }
+    $scheme = strtolower($p['scheme'] ?? 'http');
+    $port = $p['port'] ?? ($scheme === 'https' ? 443 : 80);
+    $ip = $ips[0];
+    $st->headers = []; $st->body = '';
+    $c = curl_init($st->url);
+    curl_setopt_array($c, [
+        CURLOPT_RESOLVE => ["$host:$port:" . (str_contains($ip, ':') ? "[$ip]" : $ip)],
+        CURLOPT_FOLLOWLOCATION => false, CURLOPT_FORBID_REUSE => true, CURLOPT_FRESH_CONNECT => true, CURLOPT_TIMEOUT => $st->timeout, CURLOPT_CONNECTTIMEOUT => min(5, $st->timeout),
+        CURLOPT_USERAGENT => 'Upcheck/1.0 (uptime monitor)', CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+        CURLOPT_HTTPHEADER => ['Accept-Encoding: identity'],
+        CURLOPT_HEADERFUNCTION => function ($c, $l) use ($st) { if (($i = strpos($l, ':')) > 0) $st->headers[strtolower(substr($l, 0, $i))] = trim(substr($l, $i + 1)); return strlen($l); },
+        CURLOPT_WRITEFUNCTION => function ($c, $d) use ($st) { $st->body .= $d; return strlen($st->body) > 262144 ? -1 : strlen($d); },
+    ]);
+    return $c;
+}
+
+/** Looks at a finished request. Returns true when the monitor needs another request (a redirect), false when it is done. */
+function uc_hop_done(stdClass $st, int $errno, int $status, string $error): bool {
+    if ($errno && $errno !== 23) { $st->res['err'] = $errno === 28 ? 'Timed out after ' . $st->timeout . ' seconds' : ($errno === 60 ? 'The security certificate is not valid' : 'Could not connect (' . $error . ')'); return false; }
+    if ($status >= 300 && $status < 400 && isset($st->headers['location']) && $st->hop < 3) {
+        $st->url = uc_absolute($st->url, $st->headers['location']);
+        $st->hop++;
+        return true;
     }
-    $res['ms'] = (int) round((microtime(true) - $start) * 1000);
-    return $res;
+    $st->res['status'] = $status;
+    $want = (int) $st->m['expect'];
+    $statusOk = $want > 0 ? $status === $want : ($status >= 200 && $status < 400);
+    if (!$statusOk) $st->res['err'] = "Answered with status $status";
+    elseif ($st->m['keyword'] !== '' && stripos($st->body, $st->m['keyword']) === false) $st->res['err'] = 'The page does not contain "' . $st->m['keyword'] . '"';
+    else $st->res['ok'] = true;
+    return false;
+}
+
+/**
+ * Checks several monitors at the same time (up to $parallel at once), so one slow or dead site does not hold up the rest.
+ * Returns the results in the same order as the input list.
+ */
+function uc_check_many(array $monitors, int $parallel = 10): array {
+    $states = [];
+    foreach (array_values($monitors) as $i => $m) {
+        $states[$i] = (object) ['m' => $m, 'url' => $m['url'], 'hop' => 0, 'start' => microtime(true), 'timeout' => max(2, min(30, (int) $m['timeout'])),
+            'res' => ['ok' => false, 'ms' => 0, 'status' => 0, 'err' => ''], 'headers' => [], 'body' => ''];
+    }
+    $mh = curl_multi_init();
+    $queue = array_keys($states);
+    $running = []; // handle id => [handle, state index]
+    $launch = function (int $i) use (&$running, $mh, $states): void {
+        $c = uc_hop_start($states[$i]);
+        if ($c === null) { $states[$i]->res['ms'] = (int) round((microtime(true) - $states[$i]->start) * 1000); return; }
+        curl_multi_add_handle($mh, $c);
+        $running[spl_object_id($c)] = [$c, $i];
+    };
+    do {
+        while ($queue && count($running) < max(1, $parallel)) $launch(array_shift($queue));
+        if (!$running) break;
+        curl_multi_exec($mh, $still);
+        if (curl_multi_select($mh, 0.5) === -1) usleep(20000);
+        while ($info = curl_multi_info_read($mh)) {
+            [$c, $i] = $running[spl_object_id($info['handle'])];
+            $st = $states[$i];
+            $again = uc_hop_done($st, (int) $info['result'], (int) curl_getinfo($c, CURLINFO_RESPONSE_CODE), curl_error($c));
+            curl_multi_remove_handle($mh, $c);
+            unset($running[spl_object_id($c)]);
+            curl_close($c);
+            if ($again) $launch($i);
+            else $st->res['ms'] = (int) round((microtime(true) - $st->start) * 1000);
+        }
+    } while ($running || $queue);
+    curl_multi_close($mh);
+    $out = [];
+    foreach ($states as $i => $st) $out[$i] = $st->res;
+    return $out;
 }
 
 function uc_absolute(string $base, string $loc): string {
@@ -101,8 +142,84 @@ function uc_absolute(string $base, string $loc): string {
     return $origin . $dir . $loc;
 }
 
+// ---- push alerts: ntfy, Telegram or Discord, next to email ----
+
+function uc_push_settings(): array {
+    return ['kind' => uc_setting('push_kind', 'none'), 'url' => uc_setting('push_url'), 'token' => uc_setting('tg_token'), 'chat' => uc_setting('tg_chat')];
+}
+
+/** Returns '' when the settings for a push channel look right, otherwise a plain-English problem. */
+function uc_push_problem(string $kind, string $url, string $token, string $chat): string {
+    if ($kind === 'none') return '';
+    if ($kind === 'ntfy') {
+        $re = uc_allow_private() ? '#^https?://[^\s/]+/[^\s/]+#i' : '#^https://[^\s/]+/[^\s/]+#i';
+        if (strlen($url) > 300 || !preg_match($re, $url)) return 'The ntfy address must look like https://ntfy.sh/your-topic-name.';
+        $host = strtolower((string) parse_url($url, PHP_URL_HOST));
+        $ips = uc_resolve($host);
+        return is_string($ips) ? $ips : '';
+    }
+    if ($kind === 'discord') return preg_match('#^https://(discord|discordapp)\.com/api/webhooks/\d+/[A-Za-z0-9_-]+$#', $url) && strlen($url) <= 300 ? '' : 'That does not look like a Discord webhook address. It starts with https://discord.com/api/webhooks/.';
+    if ($kind === 'telegram') {
+        if (!preg_match('/^\d{5,}:[A-Za-z0-9_-]{30,}$/', $token)) return 'That does not look like a Telegram bot token. @BotFather gives you one that looks like 123456789:AAH….';
+        return preg_match('/^(-?\d{1,20}|@[A-Za-z0-9_]{5,32})$/', $chat) ? '' : 'The Telegram chat must be a number (like 123456789) or a channel name starting with @.';
+    }
+    return 'Choose where push alerts should go.';
+}
+
+function uc_push_name(string $kind): string { return ['ntfy' => 'ntfy', 'telegram' => 'Telegram', 'discord' => 'Discord'][$kind] ?? $kind; }
+
+/** POST to one address. Returns '' on success or a short reason. The address is looked up once and pinned, and redirects are never followed. */
+function uc_post(string $url, string $payload, array $headers, bool $pin): string {
+    if (isset($GLOBALS['uc_poster'])) return (string) ($GLOBALS['uc_poster'])($url, $payload, $headers);
+    $p = parse_url($url);
+    $host = strtolower($p['host'] ?? '');
+    $c = curl_init($url);
+    $opt = [CURLOPT_POST => true, CURLOPT_POSTFIELDS => $payload, CURLOPT_HTTPHEADER => $headers, CURLOPT_RETURNTRANSFER => true, CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_TIMEOUT => 10, CURLOPT_CONNECTTIMEOUT => 5, CURLOPT_USERAGENT => 'Upcheck/1.0 (alerts)', CURLOPT_PROTOCOLS => uc_allow_private() ? CURLPROTO_HTTP | CURLPROTO_HTTPS : CURLPROTO_HTTPS];
+    if ($pin) {
+        $ips = uc_resolve($host);
+        if (is_string($ips)) { curl_close($c); return $ips; }
+        $port = $p['port'] ?? (($p['scheme'] ?? 'https') === 'https' ? 443 : 80);
+        $opt[CURLOPT_RESOLVE] = ["$host:$port:" . (str_contains($ips[0], ':') ? "[$ips[0]]" : $ips[0])];
+    }
+    curl_setopt_array($c, $opt);
+    curl_exec($c);
+    $err = curl_errno($c) ? 'could not connect' : '';
+    $status = (int) curl_getinfo($c, CURLINFO_RESPONSE_CODE);
+    curl_close($c);
+    if ($err !== '') return $err;
+    return $status >= 200 && $status < 300 ? '' : "it answered with status $status";
+}
+
+/** Sends one push alert. Returns null when no push channel is set up, otherwise ['ok' => bool, 'err' => string, 'name' => string]. */
+function uc_push_send(string $title, string $body, ?array $cfg = null): ?array {
+    $cfg ??= uc_push_settings();
+    $kind = $cfg['kind'];
+    if ($kind === 'none' || uc_push_problem($kind, $cfg['url'], $cfg['token'], $cfg['chat']) !== '') return $kind === 'none' ? null : ['ok' => false, 'err' => 'the settings are not valid', 'name' => uc_push_name($kind)];
+    $title = mb_substr(preg_replace('/[\r\n]+/', ' ', $title), 0, 100);
+    $body = mb_substr($body, 0, 1500);
+    if (isset($GLOBALS['uc_pusher'])) $err = (string) ($GLOBALS['uc_pusher'])($kind, $title, $body);
+    elseif ($kind === 'ntfy') $err = uc_post($cfg['url'], $body, ['Title: ' . $title, 'Content-Type: text/plain; charset=utf-8'], true);
+    elseif ($kind === 'discord') $err = uc_post($cfg['url'], json_encode(['content' => "**$title**\n$body"], JSON_UNESCAPED_UNICODE), ['Content-Type: application/json'], false);
+    else $err = uc_post('https://api.telegram.org/bot' . $cfg['token'] . '/sendMessage', http_build_query(['chat_id' => $cfg['chat'], 'text' => "$title\n\n$body"]), ['Content-Type: application/x-www-form-urlencoded'], false);
+    return ['ok' => $err === '', 'err' => $err, 'name' => uc_push_name($kind)];
+}
+
+/** Tells everyone by every channel that is set up, and remembers whether it worked, so a broken mail setup does not go unnoticed. */
 function uc_alert(string $subject, string $body): void {
-    foreach (uc_emails(uc_setting('alert_emails')) as $to) uc_mail($to, $subject, $body);
+    $problems = [];
+    $channels = 0;
+    foreach (uc_emails(uc_setting('alert_emails')) as $to) {
+        $channels++;
+        if (!uc_mail($to, $subject, $body)) $problems[] = "email to $to";
+    }
+    if (($p = uc_push_send($subject, $body)) !== null) {
+        $channels++;
+        if (!$p['ok']) $problems[] = $p['name'] . ($p['err'] !== '' ? ' (' . $p['err'] . ')' : '');
+    }
+    if (!$channels) $problems[] = 'nobody is set up to receive alerts';
+    uc_set('last_alert_at', (string) time());
+    uc_set('last_alert_error', implode('; ', $problems));
 }
 
 function uc_duration(int $s): string {
@@ -117,8 +234,10 @@ function uc_run_all(?int $now = null): int {
     $db = uc_db();
     $need = max(1, (int) uc_env('UPCHECK_FAILS_BEFORE_DOWN', '2'));
     $n = 0;
-    foreach ($db->query('SELECT * FROM monitors ORDER BY id')->fetchAll(PDO::FETCH_ASSOC) as $m) {
-        $r = uc_check($m);
+    $all = $db->query('SELECT * FROM monitors ORDER BY id')->fetchAll(PDO::FETCH_ASSOC);
+    $results = uc_check_many($all);
+    foreach ($all as $k => $m) {
+        $r = $results[$k];
         $db->prepare('INSERT INTO checks (monitor, at, ok, ms, status, err) VALUES (?, ?, ?, ?, ?, ?)')->execute([$m['id'], $now, (int) $r['ok'], $r['ms'], $r['status'], $r['err']]);
         $n++;
         if ($r['ok']) {
