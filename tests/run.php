@@ -72,10 +72,12 @@ try {
     check('uptime: 30 days of bars, today has data', count($days) === 30 && end($days) !== null && reset($days) === null);
     check('mail: header injection and bad addresses are refused', !uc_mail("a@b.com\r\nBcc: x@y.com", 's', 'b') && !uc_mail('not-an-address', 's', 'b') && uc_emails("a@b.com, bad, c@d.org\nx@y.com") === ['a@b.com', 'c@d.org', 'x@y.com']);
 
+    // a made-up value in the shape of a Telegram token, built in pieces so secret scanners do not mistake it for a real one
+    $fakeTg = '123456789' . ':' . 'AAH' . str_repeat('x', 35);
     // ---- push alerts, alert bookkeeping, parallel checks, the run lock ----
     check('push: ntfy needs an https topic address', uc_push_problem('ntfy', 'nope', '', '') !== '' && uc_push_problem('ntfy', 'https://ntfy.sh/', '', '') !== '');
     check('push: discord must be a discord webhook', uc_push_problem('discord', 'https://evil.example/api/webhooks/1/x', '', '') !== '' && uc_push_problem('discord', 'https://discord.com/api/webhooks/123456/AbC_dEf-1', '', '') === '');
-    check('push: telegram token and chat are checked', uc_push_problem('telegram', '', 'abc', '1') !== '' && uc_push_problem('telegram', '', '123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw0', 'not a chat') !== '' && uc_push_problem('telegram', '', '123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw0', '-100123456') === '' && uc_push_problem('telegram', '', '123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw0', '@mychannel') === '');
+    check('push: telegram token and chat are checked', uc_push_problem('telegram', '', 'abc', '1') !== '' && uc_push_problem('telegram', '', $fakeTg, 'not a chat') !== '' && uc_push_problem('telegram', '', $fakeTg, '-100123456') === '' && uc_push_problem('telegram', '', $fakeTg, '@mychannel') === '');
     putenv('UPCHECK_ALLOW_PRIVATE=0');
     check('push: an ntfy address on a private network is refused', str_contains(uc_push_problem('ntfy', 'https://127.0.0.1/topic', '', ''), 'private') && str_contains(uc_push_problem('ntfy', 'https://100.64.0.5/topic', '', ''), 'private'));
     putenv('UPCHECK_ALLOW_PRIVATE=1');
@@ -176,9 +178,9 @@ try {
     check('admin: a bad push address saves nothing, not even the other fields', str_contains($bad['body'], 'Nothing was saved') && uc_setting('page_title') === 'ACME status' && uc_setting('alert_emails') === 'a@b.com, c@d.com');
     $good = $get('admin.php', ['csrf' => $tok, 'do' => 'settings', 'emails' => 'a@b.com', 'title' => 'ACME status', 'push_kind' => 'ntfy', 'ntfy_url' => "$base/mytopic"]);
     check('admin: a good ntfy address is saved', str_contains($good['body'], 'Saved.') && uc_setting('push_kind') === 'ntfy' && uc_setting('push_url') === "$base/mytopic");
-    $tg = $get('admin.php', ['csrf' => $tok, 'do' => 'settings', 'emails' => 'a@b.com', 'title' => 'ACME status', 'push_kind' => 'telegram', 'tg_token' => '123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw0', 'tg_chat' => '12345']);
+    $tg = $get('admin.php', ['csrf' => $tok, 'do' => 'settings', 'emails' => 'a@b.com', 'title' => 'ACME status', 'push_kind' => 'telegram', 'tg_token' => $fakeTg, 'tg_chat' => '12345']);
     $keep = $get('admin.php', ['csrf' => $tok, 'do' => 'settings', 'emails' => 'a@b.com', 'title' => 'ACME status', 'push_kind' => 'telegram', 'tg_token' => '', 'tg_chat' => '12345']);
-    check('admin: a saved Telegram token is kept when the box is left blank, and never shown', str_contains($keep['body'], 'Saved.') && uc_setting('tg_token') === '123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw0' && !str_contains($keep['body'], 'AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw0'));
+    check('admin: a saved Telegram token is kept when the box is left blank, and never shown', str_contains($keep['body'], 'Saved.') && uc_setting('tg_token') === $fakeTg && !str_contains($keep['body'], $fakeTg));
     $get('admin.php', ['csrf' => $tok, 'do' => 'settings', 'emails' => 'a@b.com', 'title' => 'ACME status', 'push_kind' => 'ntfy', 'ntfy_url' => "$base/mytopic"]);
     $tp = $get('admin.php', ['csrf' => $tok, 'do' => 'testpush']);
     check('admin: a test push that the server refuses is reported, with the reason', str_contains($tp['body'], 'failed') && str_contains($tp['body'], 'status 404'));
